@@ -133,7 +133,7 @@ The [indexing subsystem architecture](architecture/indexing.md) spans DDL and DM
 
 #### Indexing
 
-- [Create indexes](architecture/indexing.md#create-indexes): command handling, orchestration, and PostgreSQL DDL outline, referencing shared extraction and storage for the initial build.
+- [Create indexes](architecture/indexing.md#create-indexes): gateway-to-extension handoff and completion polling, with command parsing, orchestration, and PostgreSQL DDL still outlined; initial builds reference shared extraction and storage.
 - [Drop indexes](architecture/indexing.md#drop-indexes): scaffold only.
 
 ### DML

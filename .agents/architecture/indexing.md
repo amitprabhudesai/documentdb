@@ -2,7 +2,7 @@
 
 See the [architecture reference](../arch.md#subsystem-architecture) for DDL and DML context and the [operating policy](../instructions.md) for contribution guidance.
 
-**Partial draft:** the access-method/operator-class binding, term representation, and BSON-to-term generation sections describe implementation evidence for maintainer review. Other sections remain outlines, not assertions of verified behavior. Index definition (DDL), write-path maintenance, and query-path utilization are separate flows that share operator-class semantics and physical storage. The running example is a regular `{ a: 1 }` index.
+**Partial draft:** the create-index entry point, access-method/operator-class binding, term representation, and BSON-to-term generation sections describe implementation evidence for maintainer review. Other sections remain outlines, not assertions of verified behavior. Index definition (DDL), write-path maintenance, and query-path utilization are separate flows that share operator-class semantics and physical storage. The running example is a regular `{ a: 1 }` index.
 
 ## Shared foundations
 
@@ -106,15 +106,71 @@ The representation is shared by document extraction and query matching. Write-si
 
 ## Create indexes
 
-This outline follows `createIndexes` from the wire-protocol entry point down to PostgreSQL DDL. Initial index population uses the [term-generation machinery](#bson-to-term-generation) also used for ongoing writes; the [physical storage layer](#extended-rum-physical-storage) is shared by builds, writes, and reads.
+This flow follows `createIndexes` from the wire-protocol entry point down to PostgreSQL DDL. The entry-point handoff and completion polling are described below; command parsing and build orchestration remain outlines. Initial index population uses the [term-generation machinery](#bson-to-term-generation) also used for ongoing writes; the [physical storage layer](#extended-rum-physical-storage) is shared by builds, writes, and reads.
 
 ### Wire-protocol entry point
 
 #### Command dispatch and request context
 
+This trace starts with an already classified request in [the request processor](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/process.rs). Wire framing, decoding, and authentication precede this boundary and are outside this slice. Both `RequestType::CreateIndex` and `RequestType::CreateIndexes` dispatch to `process_create_indexes()` in [processor/indexing.rs](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/indexing.rs).
+
+```text
+RequestType::CreateIndex | RequestType::CreateIndexes
+  -> process_create_indexes()
+     -> PgDataClient::execute_create_indexes()
+        -> query_catalog.create_indexes_background()
+           -> SELECT * FROM documentdb_api.create_indexes_background($1, $2)
+              -> C: command_create_indexes_background()
+                 -> ReindexOrCreateCommandCore()
+                    -> create_indexes_background_internal(...)
+```
+
 #### Gateway-to-backend handoff
 
+In [documentdb_data_client.rs](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/documentdb_data_client.rs), `execute_create_indexes()` calls `run_db_bson_rows()`. That helper takes the database name and BSON command from the request context and passes them as query parameters. The gateway does not construct physical PostgreSQL index DDL at this boundary. The default [query catalog](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/query_catalog.rs) supplies:
+
+```sql
+SELECT * FROM documentdb_api.create_indexes_background($1, $2)
+```
+
+The [SQL declaration](../../pg_documentdb/sql/udfs/index_mgmt/create_index_background--latest.sql) defines `__API_SCHEMA_V2__.create_indexes_background(text, bson)` as a `LANGUAGE C`, `VOLATILE` function bound through `MODULE_PATHNAME` to `command_create_indexes_background`. Its record result is a positional contract with the gateway:
+
+| Zero-based position | OUT column | Type | Purpose |
+| --- | --- | --- | --- |
+| 0 | `retval` | `bson` | Command response document. |
+| 1 | `ok` | `boolean` | Success indicator for the submission/command. |
+| 2 | `requests` | `bson` | Internal request details used to check completion. |
+
+In [create_indexes_background.c](../../pg_documentdb/src/commands/create_indexes_background.c), `command_create_indexes_background()` constructs a call to `create_indexes_background_internal()` in the internal API schema, passing the database name and BSON index specification. `ReindexOrCreateCommandCore()` rejects read-only execution and delegates that call to `RunIndexCommandOnMetadataCoordinator()`. The latter executes through SPI when already on the metadata coordinator, or uses the metadata-coordinator routing hook otherwise.
+
+On return, the common wrapper separates the internal `indexRequest` details from the command response. `ComposeBuildIndexResponse()` packages the response, success flag, and request-details document in the three-column order above. Parsing, catalog registration, queueing, and worker execution beneath the internal submission function are reserved for the orchestration sections below.
+
 #### Response and error propagation
+
+**Submission and completion are separate interactions.** Despite the SQL comment describing submission and waiting together, neither `command_create_indexes_background()` nor `ReindexOrCreateCommandCore()` contains the completion-polling loop. For this gateway path, `process_create_indexes()` interprets the returned row and `wait_for_index()` owns polling:
+
+```text
+submission result
+  ok=false -> parse and map the returned index error
+  ok=true  -> read requests from column 2
+                empty document -> return original command response
+                requests present -> poll check_build_index_status(requests)
+                                      ok=false -> mapped error
+                                      complete=false -> continue polling
+                                      complete=true -> return original response
+```
+
+The method named `get_index_build_id()` reads column 2 as a BSON document; this is the request-details document, not a scalar identifier. `execute_wait_for_index()` passes it to the second catalog query:
+
+```sql
+SELECT * FROM documentdb_api_internal.check_build_index_status($1)
+```
+
+Its [SQL result contract](../../pg_documentdb/sql/udfs/index_mgmt/create_index_background--latest.sql) is `(retval bson, ok boolean, complete boolean)`. The C implementation routes the status check to `check_build_index_status_internal()` and packages those columns through `ComposeCheckIndexStatusResponse()`.
+
+The gateway propagates SQL execution errors and rejects empty result sets. For returned `ok=false` results, `parse_create_index_error()` extracts the nested `raw` response's error code/message and maps them through the gateway's PostgreSQL error conversion. For a successful completed poll, it returns the original submission response, not the status document.
+
+`wait_for_index()` polls at the configured `index_build_sleep_milli_secs()` interval and checks elapsed `maxTimeMS` after an incomplete successful poll. A timeout ends this wait with an error; this code path alone does not establish that the underlying build has been cancelled. The entry-point ownership boundary is therefore: the extension routes submission and returns its response plus completion handle; the gateway interprets that result and waits for completion. These statements are based on source inspection, not a fresh runtime test.
 
 ### Command parsing and validation
 
