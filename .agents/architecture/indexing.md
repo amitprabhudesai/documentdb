@@ -1,0 +1,285 @@
+# Indexing subsystem architecture
+
+See the [architecture reference](../arch.md#subsystem-architecture) for DDL and DML context and the [operating policy](../instructions.md) for contribution guidance.
+
+**Partial draft:** the access-method/operator-class binding, term representation, and BSON-to-term generation sections describe implementation evidence for maintainer review. Other sections remain outlines, not assertions of verified behavior. Index definition (DDL), write-path maintenance, and query-path utilization are separate flows that share operator-class semantics and physical storage. The running example is a regular `{ a: 1 }` index.
+
+## Shared foundations
+
+### Scope and end-to-end map
+
+#### Subsystem boundaries and responsibilities
+
+#### Request-to-storage flow
+
+#### Terminology and running example
+
+### Access method and operator-class binding
+
+#### Storage responsibilities versus BSON semantics
+
+At this boundary, PostgreSQL DDL has selected an indexed column, an access method, and an operator class. For the running example, the relevant fragment is:
+
+```sql
+USING documentdb_rum (
+    document documentdb_api_internal.bson_rum_composite_path_ops(
+        pathspec='[ "a" ]', tl=2691
+    )
+)
+```
+
+The indexed input is the BSON `document` column, not a SQL expression extracting `a`. The access method supplies index storage and traversal machinery; the operator class supplies the BSON-specific callbacks that extract, compare, and match its keys. An **index term** is a serialized search key returned by extraction, not a whole document or a heap tuple identifier. Associating terms with document tuples belongs to the access-method layer.
+
+The [composite](../../pg_documentdb/sql/schema/composite_path_operator_class--0.103-0.sql) and [single-path](../../pg_documentdb/sql/schema/single_path_operator_class--0.10-0.sql) operator-class templates both declare input type `bson` and `STORAGE bytea`: the indexed column and the stored terms have different representations. The `gin_` prefix on support functions reflects the shared GIN/RUM extensibility vocabulary; it does not mean this statement selects PostgreSQL's `gin` access method.
+
+#### Operator strategies and support-function registration
+
+An operator class registers two different numbered interfaces. `OPERATOR` entries associate query operators with **strategy numbers**; for example, `@=` has strategy 1. `FUNCTION` entries identify **support-function slots**. These number spaces are independent: strategy 1 is not support function 1.
+
+The composite template registers:
+
+| Support slot | Function | Responsibility |
+| --- | --- | --- |
+| 1 | `gin_bson_compare` | Compare serialized index terms. |
+| 2 | `gin_bson_composite_path_extract_value` | Extract terms from an indexed BSON document. |
+| 3 | `gin_bson_composite_path_extract_query` | Translate a predicate and its strategy into search entries and matching state. |
+| 4 | `gin_bson_composite_path_consistent` | Interpret matches and determine whether a document recheck is needed. |
+| 5 | `gin_bson_composite_path_compare_partial` | Compare stored terms against partial/range search entries. |
+| 11 | `gin_bson_composite_path_options` | Register operator-class options and their validation/fill callbacks. |
+
+Thus `FUNCTION 2`, on line 29 of the composite template, is the document-extraction binding. The query-side callbacks must interpret the same representation as document extraction; their execution is reserved for the query-side section below.
+
+These versioned templates are not a complete inventory of every installed access method's operator family. In particular, the [Extended RUM upgrade](../../pg_documentdb_extended_rum/sql/documentdb_extended_rum--0.109-0--0.110-0.sql) adds support function 6, `gin_bson_composite_rum_config`, to its composite family. Its [SQL defines](../../pg_documentdb_extended_rum/documentdb_rum_sql_defines.sql) select `bson_extended_rum_*` classes in `documentdb_extended_rum_catalog`; do not conflate those catalog identities with the `bson_rum_*` class in the example.
+
+#### SQL-to-C bindings and operator-class options
+
+The [composite support-function SQL](../../pg_documentdb/sql/udfs/rum/composite_path_operator_functions--0.110-0.sql) connects the registered SQL extraction function to its C symbol:
+
+```sql
+CREATE OR REPLACE FUNCTION
+    __API_SCHEMA_INTERNAL_V2__.gin_bson_composite_path_extract_value(
+        __CORE_SCHEMA__.bson, internal
+    )
+RETURNS internal
+LANGUAGE c
+IMMUTABLE PARALLEL SAFE STRICT
+AS 'MODULE_PATHNAME', $function$gin_bson_composite_path_extract_value$function$;
+```
+
+Schema/module placeholders are resolved when the extension SQL is generated and installed. This declaration binds a SQL function to an entry point; the operator-class declaration separately assigns that SQL function to support slot 2. The [single-path declarations](../../pg_documentdb/sql/udfs/rum/single_path_extensibility_functions--0.10-0.sql) establish the analogous binding.
+
+In [the composite C implementation](../../pg_documentdb/src/opclass/bson_gin_composite_entrypoint.c), `gin_bson_composite_path_options()` registers `BsonGinCompositePathOptions`. `FillCompositePathSpec()` parses `pathspec` into an internal sequence of paths, lengths, and sort directions. Extraction retrieves the resulting options with `PG_GET_OPCLASS_OPTIONS()`; these are configuration attached to the indexed column, not independent per-row SQL expressions.
+
+| Option | Role |
+| --- | --- |
+| `pathspec` | Ordered path list; strings denote ascending paths, documents such as `{ "b": -1 }` specify descending paths. |
+| `tl` | Term-size budget used to derive per-path truncation limits. |
+| `cl` | Index collation configuration. |
+| `wki`, `wkl` | Wildcard path ordinal and wildcard path-size limit. |
+| `rct` | Reduced correlated-term generation mode. |
+| `mkp` | Metadata-based tracking of multikey/truncation state. |
+| `v` | Options-structure version. |
+
+Availability and effective values also depend on the command generator, access-method capabilities, and feature configuration; registering an option alone does not establish that every access method supports its use.
+
+#### One indexed path versus the single-path operator class
+
+The number of user-specified paths does not select the operator class by itself. In [index creation](../../pg_documentdb/src/commands/create_indexes.c), default resolution and `IsCompositePathIndex()` feed `GenerateIndexExprStr()`, which also checks `canSupportCompositeTerm`. The [current composite default](../../pg_documentdb/src/configs/feature_flag_configs.c) is enabled, although configuration/hooks and index eligibility can change the selection.
+
+Consequently, a regular `{ a: 1 }` can use `bson_rum_composite_path_ops(pathspec='[ "a" ]',tl=2691)`. With composite indexing disabled, the regular single-path branch instead uses `bson_rum_single_path_ops(path='a',tl=2699)` under the usual large-key settings and without a smaller truncation override. The single-path template's PostgreSQL `DEFAULT` declaration does not override the command generator's explicit choice of a composite class.
+
+The extraction implementations are also distinct. `gin_bson_single_path_extract_value()` calls `GenerateSinglePathTermsCore()` in [the shared traversal core](../../pg_documentdb/src/opclass/bson_gin_core.c). The composite entry point calls `GenerateCompositeTermsCore()`, even for one path. They reuse traversal/serialization machinery, but have different array, missing-value, and bookkeeping behavior; they are not interchangeable aliases.
+
+### Term representation and metadata
+
+Keep three representations distinct:
+
+| Representation | Example/owner |
+| --- | --- |
+| Logical key | The value at `a`, or an ordered tuple of values at `a` and `b`. |
+| Decoded test output | BSON such as `{ "$": [1, 2] }`, with explicit BSON numeric types in actual output. |
+| Serialized term | A `bytea` containing encoding metadata and value/path data, produced by [gin_index_term.c](../../pg_documentdb/src/opclass/gin_index_term.c). |
+
+`SerializeTermToWriter()` can replace a redundant configured path with `$` or omit it in value-only encoding. `BuildSerializedIndexTerm()` handles encoding metadata, including truncation and descending state, and can select a comparable encoding. `SerializeCompositeBsonIndexTerm()` packs multiple component terms; a single component does not need that composite wrapper. Do not treat the helper's BSON rendering as an on-disk byte-layout specification, or `$` as a required field in user documents.
+
+The representation is shared by document extraction and query matching. Write-side bookkeeping is described under [bookkeeping terms and metadata-based tracking](#bookkeeping-terms-and-metadata-based-tracking).
+
+## Create indexes
+
+This outline follows `createIndexes` from the wire-protocol entry point down to PostgreSQL DDL. Initial index population uses the [term-generation machinery](#bson-to-term-generation) also used for ongoing writes; the [physical storage layer](#extended-rum-physical-storage) is shared by builds, writes, and reads.
+
+### Wire-protocol entry point
+
+#### Command dispatch and request context
+
+#### Gateway-to-backend handoff
+
+#### Response and error propagation
+
+### Command parsing and validation
+
+#### Index specifications and parsed representation
+
+#### Defaults and effective options
+
+#### Supported combinations and validation boundaries
+
+### Index-creation orchestration
+
+#### Catalog metadata and index identity
+
+#### Existing-index handling
+
+#### Build modes, execution, and transaction boundaries
+
+#### Failure handling and cleanup ownership
+
+### PostgreSQL DDL construction
+
+#### Statement and index-expression generation
+
+#### Access-method and operator-class selection
+
+#### Running example: translating `{ a: 1 }`
+
+#### Variants: unique, sparse, partial, wildcard, and specialized indexes
+
+## Drop indexes
+
+## Write-path index maintenance
+
+This path maintains entries for an existing index definition, using its configured [operator class](#access-method-and-operator-class-binding). Extraction is shared with initial index builds; it is not exclusive to DML.
+
+### Existing index specification and options
+
+### BSON-to-term generation
+
+#### Extraction callback and shared term-generation core
+
+The production and test paths converge in [bson_gin_composite_entrypoint.c](../../pg_documentdb/src/opclass/bson_gin_composite_entrypoint.c):
+
+```text
+Operator-class support slot 2
+  -> SQL function -> C gin_bson_composite_path_extract_value()
+                      reads installed operator-class options
+                         |
+                         v
+                  GenerateCompositeTermsCore()
+                         ^
+                         |
+SQL test helper -> gin_bson_get_composite_path_generated_terms()
+                    constructs options from test arguments
+                    decodes returned terms into readable BSON
+```
+
+The production callback takes a BSON document and an output term-count pointer, retrieves the options, and returns a `Datum` array of serialized terms. `GenerateCompositeTermsCore()` first calls `BuildSinglePathTermsForCompositeTerms()`, which configures per-path state and uses `GenerateTermsForPath()` to traverse the document. For exactly one configured path, it returns those path terms with the required bookkeeping. For multiple paths, it combines per-path entries, with a separate reduced-correlated mode, before adding bookkeeping.
+
+#### Scalars, missing paths, arrays, and compound terms
+
+The opening cases in [the SQL test](../../pg_documentdb/src/test/regress/sql/bson_composite_index_tests_insert_terms.sql) and [its checked-in expectations](../../pg_documentdb/src/test/regress/expected/bson_composite_index_tests_insert_terms.out) provide concrete examples. The following outputs retain their explicit BSON types.
+
+For document `{ "a": 1, "b": 2 }` and `pathspec='[ "a", "b" ]'`, extraction produces one tuple term:
+
+```json
+{ "$" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+```
+
+Positions follow `pathspec`, not the source document's field order. For a single configured path, the test with nested document `{ "a": { "b": { "c": 1 } } }` and `pathspec='[ "a.b.c" ]'` instead renders:
+
+```json
+{ "$" : { "$numberInt" : "1" }, "t" : false }
+```
+
+This is the one-path composite machinery used by the running example, without a tuple wrapper. The dotted path traverses nested fields: the adjacent test with literal field name `"a.b.c"` produces an undefined sentinel, not the value of that literal field.
+
+For `{ "a": [1, 2, 3], "b": 2 }` and two paths, array expansion produces three value tuples and a multikey marker:
+
+```json
+{ "$" : [ { "$numberInt" : "1" }, { "$numberInt" : "2" } ] }
+{ "$" : [ { "$numberInt" : "2" }, { "$numberInt" : "2" } ] }
+{ "$" : [ { "$numberInt" : "3" }, { "$numberInt" : "2" } ] }
+{ "" : [ ] }
+```
+
+The parallel-array case in this helper configuration generates six combinations of `[1, 2, 3]` and `[true, false]`, plus the marker. This does not establish that every production mode permits parallel arrays: `GenerateCompositeTermsCore()` consults `ShouldFailOnParallelIndexArrays()` and has a distinct reduced-correlated branch.
+
+If `a` is absent and `b` is `[true, false]`, missing components retain their position:
+
+```json
+{ "$" : [ { "$undefined" : true }, true ] }
+{ "$" : [ { "$undefined" : true }, false ] }
+{ "" : [ ] }
+```
+
+Missing-path sentinels must not be equated with literal nulls. The composite traversal explicitly distinguishes them; the query side supplies the corresponding predicate semantics. Arrays can yield many terms, so neither the number of terms nor their rendered shape is a one-to-one representation of input documents.
+
+#### Ordering, collation, and truncation
+
+`UpdateCompositePathData()` applies each path's direction and carries collation into term metadata. `gin_bson_compare()` compares serialized terms, with collation lookup gated by `EnableCollationWithNonUniqueOrderedIndexes`; ordering is not a generic lexicographic comparison of the helper's printed JSON. Collation also reaches serialization, where oversized collation-aware terms can be rejected under `FailOnCollatedIndexTermTruncation`. Detailed collation/query compatibility remains part of the unfilled query-side section.
+
+`GetSinglePathTermCreateMetadata()` derives component budgets from the overall budget and path count, reserving component overhead. Value-only encoding can adjust that budget further. Therefore `tl` is not a promise to preserve that many characters of every string.
+
+The two-path test with `tl=50` and a long `a` string renders:
+
+```json
+{ "$" : [ { "$" : "aaaaaaaa", "t" : true }, { "$" : { "$numberInt" : "1" }, "t" : false } ] }
+{ "" : { "$maxKey" : 1 }, "t" : true }
+```
+
+The first entry contains a truncated component; the second is a special truncation marker. Truncation loses information, so matching machinery must account for it rather than treating every matching term as proof of exact document equality.
+
+#### Bookkeeping terms and metadata-based tracking
+
+In `AddTruncationOrMultiKeyTerms()`, term-based tracking appends special entries when multikey/truncation state requires them. In the examples above, `{ "": [] }` denotes multikey state, and `{ "": { "$maxKey": 1 }, "t": true }` denotes truncation. These are internal markers, not additional user values.
+
+With `mkp` enabled, the function instead updates an access-method-provided metadata blob for this state and returns the original value terms. This requires compatible access-method support: `gin_bson_composite_rum_config()` enables metadata storage, while `SupportsIndexMetadataTracking()` in [index creation](../../pg_documentdb/src/commands/create_indexes.c) checks the required capabilities before the generator emits `mkp`.
+
+The metadata-enabled test for `{ "a": [{ "x": 1, "y": 2 }] }` and paths `["a.x", "a.y", "a.z"]` reports `Term blob metadata: 15`: an overall multikey bit and all three path bits. Even absent `a.z` has an array ancestor. That result illustrates this metadata layout, not a universal bit layout for all future versions.
+
+#### Term-generation test tap and coverage boundaries
+
+`gin_bson_get_composite_path_generated_terms()` constructs version-V0 composite options from its arguments, calls the shared core, and decodes each returned term. Its fourth argument, `addMetadata`, controls whether the output includes per-component truncation information (`t`); it does **not** disable generation of bookkeeping terms. The extended helper signature also selects reduced-correlated generation and metadata-based tracking.
+
+Sharing the core gives these tests direct coverage of extraction for the supplied options. It does not by itself verify operator-class registration, SQL-to-C linkage, option propagation from `CREATE INDEX`, physical storage, or query correctness. Later cases in the same suite create real indexes, insert documents, and execute queries to exercise surrounding integration.
+
+The wrappers are not identical: production obtains installed options and an optional access-method metadata pointer; the helper synthesizes options and uses a local metadata blob. Production passes `reportEmptyArrayAsMultiKey=true`, whereas the helper passes `false` (controlling feature-usage reporting for the relevant empty-array case). Test evidence must retain those configuration/context distinctions. The examples here are inspected checked-in expectations, not a fresh regression run.
+
+### Writing index entries
+
+The [Extended RUM physical storage](#extended-rum-physical-storage) section will cover storage and write maintenance, separately from BSON term extraction.
+
+## Query-path index utilization
+
+### Available indexes, planner eligibility, and index selection
+
+### Predicate pushdown, query extraction, and bounds
+
+### Index scanning, term comparison, consistency checks, and document rechecks
+
+### Compound prefixes, ordering, and fallback conditions
+
+## Extended RUM physical storage
+
+The [`pg_documentdb_extended_rum/`](../../pg_documentdb_extended_rum/) layer is shared by initial index builds, ongoing writes, and index reads. Its detailed architecture remains an outline.
+
+### Component boundaries, access-method registration, and RUM core integration
+
+### Index builds and operator-class callback invocation
+
+### Term storage, tuple identifiers, and write maintenance
+
+### Scan execution and operator-class interaction
+
+### Concurrency, WAL, recovery, and resource-manager variants
+
+## Evidence, limitations, and open questions
+
+### Implementation owners and source references
+
+### Focused tests and integration coverage
+
+### Configuration-dependent behavior and unresolved boundaries
+
+### Agent-guidance review checkpoints
+
+As each layer is investigated, review whether verified findings warrant guidance for implementation or code review in [Extended RUM instructions](../documentdb-rum.instructions.md), [shared backend contracts](../documentdb-common.instructions.md), or, where explicitly in scope and supported by implementation evidence, [distribution guidance](../documentdb-distributed.instructions.md). Keep descriptive architecture separate from normative contribution rules; identify candidates for maintainer review rather than automatically promoting inferred behavior into policy.

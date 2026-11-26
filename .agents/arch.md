@@ -125,6 +125,27 @@ sequenceDiagram
 
 **Open questions:** review the complete cursor/session/transaction lifetime model, permitted concurrency across connections, and shutdown guarantees. The initial views identify the implementation owners but do not assert a fully verified state machine.
 
+## Subsystem architecture
+
+The [indexing subsystem architecture](architecture/indexing.md) spans DDL and DML. Its [shared foundations](architecture/indexing.md#shared-foundations) describe operator-class binding and term representation; the [Extended RUM physical storage layer](architecture/indexing.md#extended-rum-physical-storage) remains an outline shared by index builds, writes, and reads.
+
+### DDL
+
+#### Indexing
+
+- [Create indexes](architecture/indexing.md#create-indexes): command handling, orchestration, and PostgreSQL DDL outline, referencing shared extraction and storage for the initial build.
+- [Drop indexes](architecture/indexing.md#drop-indexes): scaffold only.
+
+### DML
+
+#### Write path
+
+[Index maintenance](architecture/indexing.md#write-path-index-maintenance) covers an existing index's configuration, BSON-to-term generation, and writing index entries. Term generation is partially drafted; the remaining write path is an outline.
+
+#### Query path
+
+[Index utilization](architecture/indexing.md#query-path-index-utilization) outlines available-index selection, predicate pushdown, query extraction/bounds, scanning, and document rechecks.
+
 ## Keeping this reference accurate
 
 When changing a boundary, host, contract, or lifecycle, update the affected view with implementation links and distinguish implementation evidence from illustrative deployment assumptions. Do not treat source links as proof that later code still behaves identically.
