@@ -2,7 +2,7 @@
 
 See the [architecture reference](../arch.md#subsystem-architecture) for DDL and DML context and the [operating policy](../instructions.md) for contribution guidance.
 
-**Partial draft:** the create-index entry point, access-method/operator-class binding, term representation, and BSON-to-term generation sections describe implementation evidence for maintainer review. Other sections remain outlines, not assertions of verified behavior. Index definition (DDL), write-path maintenance, and query-path utilization are separate flows that share operator-class semantics and physical storage. The running example is a regular `{ a: 1 }` index.
+**Partial draft:** the index catalog, create-index entry point and command data model, access-method/operator-class binding, term representation, and BSON-to-term generation sections describe implementation evidence for maintainer review. Other sections remain outlines, not assertions of verified behavior. Index definition (DDL), write-path maintenance, and query-path utilization are separate flows that share catalog metadata, operator-class semantics, and physical storage. The running example is a regular `{ a: 1 }` index.
 
 ## Shared foundations
 
@@ -104,9 +104,74 @@ Keep three representations distinct:
 
 The representation is shared by document extraction and query matching. Write-side bookkeeping is described under [bookkeeping terms and metadata-based tracking](#bookkeeping-terms-and-metadata-based-tracking).
 
+### Index catalog and metadata
+
+#### Logical registry and index identity
+
+`documentdb_api_catalog.collection_indexes` is the logical registry of document indexes. It stores definitions and creation validity, not index terms, and is distinct from PostgreSQL's physical index catalogs. The owning accessors are in [metadata/index.c](../../pg_documentdb/src/metadata/index.c); the original SQL objects are defined in [collection_indexes_metadata--0.10-0.sql](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.10-0.sql).
+
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `collection_id` | `bigint` | Identity of the owning collection, corresponding to the collections catalog. |
+| `index_id` | `integer` | DocumentDB-assigned index identity and primary key of this table, not a PostgreSQL index OID. |
+| `index_spec` | `index_spec_type` | Persisted index definition and options. |
+| `index_is_valid` | `boolean` | Whether index creation completed successfully. |
+
+The default index-ID generator normally takes the next value from `collection_indexes_index_id_seq`; a test GUC can supply deterministic IDs. `INVALID_INDEX_ID` is 0. Keep this identity separate from the user-visible `index_name` and physical PostgreSQL relation identity. The [metadata header](../../pg_documentdb/include/metadata/index.h) defines the ordinary physical index-name format as `documents_rum_index_<index_id>`.
+
+The schema also creates lookup indexes on `(collection_id, (index_spec).index_name)` and `(collection_id, (index_spec).index_key)`. These support catalog access; they are not the document indexes described by the rows.
+
+#### Persisted specification and C representations
+
+`index_spec_type` is a domain over the SQL composite `index_spec_type_internal`. The original domain requires a non-null name, key, and positive version; an optional TTL expiry must be nonnegative. The original eight attributes and their C counterparts are:
+
+| SQL attribute | `IndexSpec` field |
+| --- | --- |
+| `index_name` | `indexName` |
+| `index_key` | `indexKeyDocument` |
+| `index_pfe` | `indexPFEDocument` |
+| `index_wp` | `indexWPDocument` |
+| `index_is_sparse` | `indexSparse` |
+| `index_is_unique` | `indexUnique` |
+| `index_version` | `indexVersion` |
+| `index_expire_after_seconds` | `indexExpireAfterSeconds` |
+
+The [0.23 schema extension](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.23-0.sql) appends `cosmos_search_options` and `index_options`, both BSON, corresponding to `cosmosSearchOptions` and `indexOptions`. The original eight-field declaration alone is therefore not the current complete specification. Newer options such as ordered-index selection and collation are persisted in the general `index_options` document. `indexVersion` carries the index specification's `v` value; it should not be read as the operator-class term-encoding version.
+
+The [C header](../../pg_documentdb/include/metadata/index.h) separates `IndexSpec`, the persisted definition's representation, from `IndexDetails`, which adds collection/index IDs and lifecycle fields. The parsed command's `IndexDef` is a separate representation: `MakeIndexSpecForIndexDef()` in [create_indexes.c](../../pg_documentdb/src/commands/create_indexes.c) selects the persisted fields and constructs the options BSON.
+
+`IndexSpecGetDatum()` and `DatumGetIndexSpec()` explicitly marshal SQL attributes by position; the C struct is not a memory-layout copy of the SQL composite. SQL nulls for sparse/unique options map to `BoolIndexOption_Undefined`, preserving absence separately from explicit false and true. `DatumGetIndexSpec()` also checks attribute availability before reading the tenth field, retaining a missing-options fallback for the upgrade case covered by that code.
+
+The synchronization boundary therefore includes the SQL composite/domain, `IndexSpec`, both Datum converters, copying, option equivalence, command-to-spec conversion, and BSON serialization. The schema/header comments identify these related owners; changing only one representation would not establish a consistent metadata contract.
+
+#### Registration, validity, and catalog readers
+
+`RecordCollectionIndex()` inserts `(collection_id, index_spec, index_is_valid)` and returns the generated `index_id`. In the normal queued background-build branch of [create_indexes_background.c](../../pg_documentdb/src/commands/create_indexes_background.c), that ID connects catalog registration to physical DDL and the build request:
+
+```text
+Parsed IndexDef
+  -> MakeIndexSpecForIndexDef() -> IndexSpec
+     -> RecordCollectionIndex() / IndexSpecGetDatum()
+        -> collection_indexes row, initially invalid; returns index_id
+  -> CreatePostgresIndexCreationCmd(..., IndexDef, index_id, ...)
+     -> generated DDL and queued build request using that index_id
+```
+
+DDL generation uses the parsed `IndexDef`; this branch does not read the just-inserted specification back out to construct the statement. A newly created collection can take an inline-build branch instead, so the diagram is not a universal scheduling sequence.
+
+Background completion uses `MarkIndexAsValid()`; the general metadata accessor `MarkIndexesAsValid()` updates a list of IDs. `DeleteCollectionIndexRecord()` and `DeleteAllCollectionIndexRecords()` remove registry rows; those accessors alone are not physical index-drop operations.
+
+An invalid row does **not** prove a build is active: it can represent an in-progress build or an unsuccessful creation whose metadata remains. Build-in-progress state is queried separately through `index_build_is_in_progress(index_id)`. For example, `CollectionIdGetIndexes()` includes valid or actively building indexes, whereas `CollectionIdGetValidIndexes()` and `IndexNameGetReadyIndexDetails()` filter on `index_is_valid`. Index-ID lookup helpers can retrieve a row independently of that validity filter. Queue execution status is another representation, managed by the index-queue accessors in `metadata/index.c`, not an extra column in `collection_indexes`.
+
+#### Serialization and specification equivalence
+
+`IndexSpecAsBson()` and the SQL entry point `index_spec_as_bson()` use `SerializeIndexSpec()`. Serialization reconstructs BSON either for index-listing output or for replaying a creation specification; it is not a verbatim dump of the SQL composite or original request. Listing mode can rewrite text-index keys and present selected internal options under `storageEngine`.
+
+`IndexSpecOptionsAreEquivalent()` supplies semantic comparison for catalog matching, including `FindIndexWithSpecOptions()`. It is not a bytewise comparison of the composite: for example, it intentionally does not compare `v` and treats absent and explicit-false sparse/unique options alike. Detailed conflict/idempotency decisions belong to [existing-index handling](#existing-index-handling), rather than being inferred from names or raw BSON equality alone. This catalog description is based on source inspection, not a fresh database test.
+
 ## Create indexes
 
-This flow follows `createIndexes` from the wire-protocol entry point down to PostgreSQL DDL. The entry-point handoff and completion polling are described below; command parsing and build orchestration remain outlines. Initial index population uses the [term-generation machinery](#bson-to-term-generation) also used for ongoing writes; the [physical storage layer](#extended-rum-physical-storage) is shared by builds, writes, and reads.
+This flow follows `createIndexes` from the wire-protocol entry point down to PostgreSQL DDL. The entry-point handoff, completion polling, command data model, and parsing handoff are described below; the complete validation and build-orchestration flows remain to be traced. Initial index population uses the [term-generation machinery](#bson-to-term-generation) also used for ongoing writes; the [physical storage layer](#extended-rum-physical-storage) is shared by builds, writes, and reads.
 
 ### Wire-protocol entry point
 
@@ -174,15 +239,86 @@ The gateway propagates SQL execution errors and rejects empty result sets. For r
 
 ### Command parsing and validation
 
+#### External specification and command model
+
+MongoDB's [Index Management specification](https://github.com/mongodb/specifications/blob/master/source/index-management/index-management.md) is a driver-facing reference for creating, dropping, and listing indexes, not a specification of DocumentDB's internal architecture. Its [license](https://github.com/mongodb/specifications/blob/master/LICENSE.md) is Attribution-NonCommercial-ShareAlike 3.0 United States, not SSPL. The correspondence below is independently described from DocumentDB's implementation; it does not reproduce the external interfaces or assert full compatibility with that specification.
+
+For creation, the useful distinction is between one index's **key pattern and index options** (`IndexModel`/`IndexOptions` in the driver model) and **operation-wide options** (`CreateIndexOptions`/`CreateIndexesOptions`). The driver assembles per-index definitions into the command's `indexes` array. The wire document does not nest each index's settings inside an `options` member, and the driver's `keys` property becomes the wire field `key`.
+
+For the running `{ a: 1 }` example, a command document is:
+
+```json
+{
+  "createIndexes": "events",
+  "indexes": [
+    { "key": { "a": 1 }, "name": "a_1" }
+  ]
+}
+```
+
+The database is supplied through the [request context and SQL parameters](#command-dispatch-and-request-context). The external driver model provides default-name generation; in contrast, DocumentDB's per-index parser requires the wire-level `name`. Thus omitting a name from a driver call is not equivalent to omitting it from this BSON command. Operation-wide settings such as `maxTimeMS` and `commitQuorum` are conceptually separate from the per-index definition; their presence in the external model does not establish support in DocumentDB. In particular, the [gateway's wait-timeout handling](#response-and-error-propagation) is outside the C index-definition structure.
+
 #### Index specifications and parsed representation
+
+The structures are declared in [commands/create_indexes.h](../../pg_documentdb/include/commands/create_indexes.h), with parsing and conversion in [commands/create_indexes.c](../../pg_documentdb/src/commands/create_indexes.c):
+
+```text
+BSON createIndexes command
+  -> ParseCreateIndexesArg() -> CreateIndexesArg
+       collectionName + BSON indexesValue + command-control flags
+  -> GetIndexesDefList(indexesValue, ...)
+       -> ParseIndexDefDocument() -> ParseIndexDefDocumentInternal()
+            -> IndexDef per indexes[] document
+                 key -> IndexDefKey -> ordered IndexDefKeyPath list
+                 parsed predicates/projections + retained BSON + effective options
+  -> MakeIndexSpecForIndexDef() -> persisted IndexSpec
+  -> CreatePostgresIndexCreationCmd(..., IndexDef, ...) -> physical DDL
+```
+
+The last two arrows are consumers of `IndexDef`, not a claim that physical DDL is reconstructed from `IndexSpec`. The [catalog registration trace](#registration-validity-and-catalog-readers) describes their connection through `index_id`.
+
+`CreateIndexesArg` represents the command envelope: `collectionName`, the still-BSON `indexesValue`, and `ignoreUnknownIndexOptions`, `blocking`, and `skipWaitForIndex`. `ParseCreateIndexesArg()` validates the envelope, including the collection name and a present, nonempty index array; `GetIndexesDefList()` checks that each element is a document and returns a separate `List` of parsed `IndexDef` objects. `indexesValue` itself is not that parsed list.
+
+`IndexDefKey` summarizes the key pattern: index-kind flags, wildcard and `_id` identity, descending-key presence, composite-term eligibility, and the path list. Each `IndexDefKeyPath` carries a `path`, `MongoIndexKind`, wildcard flag, and `sortDirection`. For `{ a: 1 }`, the list contains one regular, non-wildcard path `a` with direction `1`. `ParseIndexDefKeyDocument()` walks keys in BSON order, preserving compound-key order; specialized text and whole-document wildcard forms also use dedicated state rather than a plain list of regular paths.
+
+The principal per-index correspondences are:
+
+| Wire field(s) | Parsed `IndexDef` representation | Persisted representation |
+| --- | --- | --- |
+| `name`, `v` | `name`, `version` | `IndexSpec.indexName`, `indexVersion`. |
+| `key` | `key` (`IndexDefKey`) plus `keyDocument` BSON | `indexKeyDocument`. |
+| `unique`, `sparse` | `unique`, `sparse` (`BoolIndexOption`) | `indexUnique`, `indexSparse`. |
+| `expireAfterSeconds` | Nullable `int *expireAfterSeconds` | `indexExpireAfterSeconds`. |
+| `partialFilterExpression` | `partialFilterExprDocument` BSON plus parsed PostgreSQL `Expr *partialFilterExpr` | `indexPFEDocument`. |
+| `wildcardProjection` | Parsed `wildcardProjectionTree` plus normalized `wildcardProjectionDocument` BSON | `indexWPDocument`. |
+| `collation` | `collationSpec` BSON value plus derived `collationString` | `indexOptions.collation`. |
+| `default_language`, `language_override`, `weights` | `defaultLanguage`, `languageOverride`, `weightsDocument` | Corresponding fields in `indexOptions`. |
+| `textIndexVersion` | `textIndexVersion`, also used by later validation | No direct field copied by `MakeIndexSpecForIndexDef()`. |
+| `2dsphereIndexVersion`, `bits`, `min`, `max`, geo-level options | Dedicated version, precision, bound, and level fields | Selected fields in `indexOptions`. |
+| `storageEngine` custom options | Recognized settings such as `enableLargeIndexKeys` and `enableCompositeTerm`; optional `amIndexOptions`/`indexDelegateAM` delegation | Selected effective settings in `indexOptions`, not an opaque copy of `storageEngine`. |
+| `cosmosSearchOptions` (DocumentDB extension) | Parsed `CosmosSearchOptions` retaining `searchOptionsDoc` | `cosmosSearchOptions`. |
+
+The BSON and parsed forms serve different consumers. For example, DDL generation needs a parsed partial predicate while the catalog retains its BSON definition; wildcard projection needs a traversal tree and a normalized persisted document. `IndexDef` is therefore neither a wire-document copy nor the [persistent SQL composite](#persisted-specification-and-c-representations). It additionally carries execution/implementation choices such as per-index `blocking`, `buildAsUnique`, reduced wildcard terms, and access-method delegation.
+
+The result model is separate again: `CreateIndexesResult` carries status, before/after counts, collection-creation information, a note, error details, and an optional `SubmittedIndexRequests` containing index IDs and a command type. `MakeCreateIndexesMsg()` serializes the command result; submission/completion handles are interpreted at the [gateway/SQL boundary](#gateway-to-backend-handoff). This internal result is not the driver's iterable of created index names.
 
 #### Defaults and effective options
 
+`ParseIndexDefDocumentInternal()` starts from a zero-initialized `IndexDef` and defaults `version` to `2` and `textIndexVersion` to `2`. Omitted sparse/unique settings remain `BoolIndexOption_Undefined`, rather than explicit false. Missing TTL expiry remains a null pointer. Required `key` and `name` fields are validated independently of these defaults.
+
+Composite selection is a further effective-option step, not a property implied by the driver's key document. `enableCompositeTerm` uses `CustomIndexOption` to distinguish unspecified, explicit false, system-default true, and explicit true. Defaults and key-kind eligibility feed `canSupportCompositeTerm` and the [operator-class choice](#one-indexed-path-versus-the-single-path-operator-class). Collation likewise has both an explicit BSON form and derived comparison state; the parser can inherit a supplied collection default when the index has no explicit collation and is not the built-in `_id` index. Feature flags and index-kind compatibility checks still apply.
+
 #### Supported combinations and validation boundaries
+
+This mapping is not a support matrix. For example, the per-index `background` field is ignored; it does not select DocumentDB's queueing mechanism or the command's `blocking` flag. `hidden: true` is rejected, whereas `hidden: false` is accepted without creating hidden-index state. Unrecognized index options normally error unless `ignoreUnknownIndexOptions` is enabled. The command parser's common-field branch labels `writeConcern`, `commitQuorum`, and `comment` as ignored/TODO rather than implementing their semantics there.
+
+Validation also spans phases: partial predicates are parsed with the effective collation, TTL and wildcard combinations are checked, and `textIndexVersion` support is deliberately validated later so an equivalent existing index can be treated as a no-op. Full conflict handling, specialized-index restrictions, and feature-dependent compatibility remain to be traced. These descriptions are source-derived, not runtime conformance-test results.
 
 ### Index-creation orchestration
 
 #### Catalog metadata and index identity
+
+The [shared catalog model](#index-catalog-and-metadata) describes the persisted specification, generated index ID, and validity/read APIs. The queued background branch records an initially invalid row before constructing DDL and queueing the build with that ID; inline creation and full transaction/cleanup behavior require the remaining orchestration trace.
 
 #### Existing-index handling
 
