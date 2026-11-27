@@ -50,39 +50,29 @@ An empty handle requires no polling. Otherwise, a successful completed poll rele
 
 ### Command parsing and validation
 
-MongoDB's [Index Management specification](https://github.com/mongodb/specifications/blob/master/source/index-management/index-management.md) provides the external driver-facing model. It separates an index's key pattern/options from operation-wide creation options; the driver assembles per-index definitions into the command's `indexes` array. The reference is licensed under [CC BY-NC-SA 3.0 US](https://github.com/mongodb/specifications/blob/master/LICENSE.md). It is not a description of DocumentDB internals or evidence of complete compatibility; the architecture here is independently described from DocumentDB's implementation.
+MongoDB's [Index Management specification](https://github.com/mongodb/specifications/blob/master/source/index-management/index-management.md) provides the external driver-facing model. It separates an index's key pattern/options from operation-wide creation options; the driver assembles per-index definitions into the command's `indexes` array.
 
 Within the backend, [command parsing](../../pg_documentdb/src/commands/create_indexes.c) separates the command envelope from individual definitions. `ParseCreateIndexesArg()` establishes request-level context; `GetIndexesDefList()` produces the per-index definitions in the command data model declared in [create_indexes.h](../../pg_documentdb/include/commands/create_indexes.h). This boundary keeps operation controls separate from the properties of one index.
 
-`IndexDef` contains the interpreted definition used by creation, not merely the incoming BSON. Its key model preserves compound-key order and index kind; effective settings depend on defaults, explicit requests, configuration, and index eligibility. Some inputs have both BSON and derived forms because their consumers differ: a partial predicate must remain representable in catalog metadata while also being usable in PostgreSQL DDL. The header and parser own the full attribute and option inventories.
+`IndexDef` contains the interpreted index-definition used by creation, not merely the incoming BSON. Its key model preserves compound-key order and index kind; effective settings depend on defaults, explicit requests, configuration, and index eligibility. Some inputs have both BSON and derived forms because their consumers differ: a partial predicate must remain representable in catalog metadata while also being usable in PostgreSQL DDL. The header and parser own the full attribute and option inventories.
 
-Validation is not confined to deserialization. It also depends on index-kind compatibility and, for some options, whether an equivalent index already exists. An accepted or ignored wire field does not necessarily enable a capability: for example, the per-index `background` field does not select DocumentDB's scheduling mechanism. Complete validation and compatibility coverage remain to be traced.
+Validation is not confined to deserialization. It also depends on index-kind compatibility and, for some options, whether an equivalent index already exists. An accepted or ignored wire field does not necessarily enable a capability: for example, the per-index `background` field does not select DocumentDB's scheduling mechanism.
 
 ### Index-creation orchestration
 
-In the normal queued background-build branch, [the backend orchestrator](../../pg_documentdb/src/commands/create_indexes_background.c) persists an initially invalid catalog entry, then uses its index identity to connect the physical command with the build request. Successful completion marks the entry valid. A newly created collection can take an inline-build branch, so queue submission is not the universal execution path.
+In the normal queued background-build branch, [the backend orchestrator](../../pg_documentdb/src/commands/create_indexes_background.c) persists an initially invalid catalog entry, then uses its index identity to connect the physical command with the build request. Successful completion marks the entry valid. If this request creates the collection, the requested indexes are built inline rather than queued. If another request wins the collection-creation race, the queued path applies. After collection creation or lookup, a transaction-scoped, per-collection advisory lock serializes index conflict checks and metadata changes.
 
 The [catalog mapping](#index-catalog-and-metadata) and physical DDL are two consumers of the parsed model. DDL generation does not require reading the just-persisted specification back out of the catalog. Catalog updates, queue execution, and physical index operations have distinct responsibilities; removing a catalog row alone is not a physical index drop.
 
-The remaining orchestration outline is:
-
-#### Existing-index handling
-
-Conflict detection, semantic equivalence, and idempotent creation.
-
 #### Build modes, execution, and transaction boundaries
 
-Inline versus queued execution, worker ownership, and transaction/concurrency boundaries.
-
-#### Failure handling and cleanup ownership
-
-Failure reporting, retries, cancellation, and reconciliation of catalog and physical state.
+This section is about inline versus queued execution, worker ownership, and transaction/concurrency boundaries. Drafting this is still pending.
 
 ### PostgreSQL DDL construction
 
 `CreatePostgresIndexCreationCmd()` and `GenerateIndexExprStr()` in [create_indexes.c](../../pg_documentdb/src/commands/create_indexes.c) lower the command data model into a PostgreSQL index definition. The key boundary is the selected indexed input, access method, operator class, and options; together they configure subsequent builds, writes, and reads.
 
-The [operator-class binding](#access-method-and-operator-class-binding) below describes that shared contract. A complete statement-level trace and the unique, sparse, partial, wildcard, and specialized-index variants remain an outline.
+The [operator-class binding](#access-method-and-operator-class-binding) below describes that shared contract.
 
 ## Drop indexes
 
