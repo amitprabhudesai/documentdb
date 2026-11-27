@@ -13,27 +13,26 @@ Indexing separates a logical index definition from its persisted metadata and ph
 | Protocol and command entry | Accept an index-management request and expose its result/completion to the client. | Gateway processor and extension SQL API. |
 | Command/model | Interpret the request, resolve effective options, and supply the definition used for creation. | `CreateIndexesArg` and `IndexDef`. |
 | Catalog metadata mapping | Map a definition to durable metadata, retrieve it, and reconstruct external specifications. | `IndexSpec` and metadata accessors. |
-| Logical data model | Persist index identity, specification, and creation validity. | `__API_CATALOG_SCHEMA__.collection_indexes`. |
+| Logical data model | Persist index identity, specification, and creation validity. | `documentdb_api_catalog.collection_indexes`. |
 | PostgreSQL index integration and BSON semantics | Bind an index to an access method/operator class and translate documents and predicates into compatible terms. | PostgreSQL DDL, operator-class options, and callbacks. |
 | Physical index storage | Organize and maintain the physical index, associate terms with document tuples, and support scans. | Extended RUM access method and on-disk index structures. |
 
-This is a responsibility view, not a single serial call stack. The catalog is a persistence branch of the command/model layer; it is not an intermediate term store. Physical builds and writes invoke BSON extraction callbacks, while reads use the corresponding query callbacks. DDL creates or removes an index definition and its physical realization; DML maintains and consumes an existing one.
+Within the indexing subsystem in the extension, these responsibilities form three architectural components:
 
-The distinction between the three model representations is central:
-
-```text
-                         IndexDef
-                    command/model layer
-                       /           \
-                      v             v
-             Catalog metadata    Physical index definition
-             IndexSpec + APIs    PostgreSQL DDL + opclass options
-                      |             |
-                      v             v
-             collection_indexes  Access-method-managed index
+```mermaid
+flowchart TB
+    command["Command/model layer<br/> - Index commands<br/> - command data model"]
+    catalog["Catalog layer<br/> - Metadata mapping<br/> - logical data model"]
+    physical["Physical layer<br/> - PostgreSQL index integration<br/> - BSON semantics<br/> - RUM storage"]
+    command --> catalog
+    command --> physical
 ```
 
-`IndexDef` is the parsed creation model, `IndexSpec` is its catalog-facing representation, and `collection_indexes` is the durable logical data model. Their roles are related, but they are not interchangeable copies of one structure. The physical branch also uses the catalog-assigned index identity; the branches are not independent lifecycle operations.
+The **command/model component** maps to [index command handling and DDL generation](../../pg_documentdb/src/commands/create_indexes.c), [build orchestration](../../pg_documentdb/src/commands/create_indexes_background.c), and [the command data model](../../pg_documentdb/include/commands/create_indexes.h). The **catalog component** maps to [metadata accessors](../../pg_documentdb/src/metadata/index.c), [catalog-facing types](../../pg_documentdb/include/metadata/index.h), and [the persisted schema](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.10-0.sql). The **physical component** encompasses [operator-class integration and BSON semantics](../../pg_documentdb/src/opclass/) and [Extended RUM storage](../../pg_documentdb_extended_rum/).
+
+The arrows express architectural dependencies, not build sequencing or strict source-directory boundaries. In particular, physical DDL generation currently lives alongside command handling. `IndexSpec` bridges the command data model and durable catalog; PostgreSQL DDL binds the physical index to its access method and operator-class configuration. The catalog-assigned index identity connects the two branches.
+
+Creating an index requires coordinating both branches: validating the definition, registering metadata, building the physical index, and recording completion or cleaning up after failure. [Index-creation orchestration](#index-creation-orchestration) owns this cross-layer control flow rather than forming another layer. The sections below follow creation and deletion, then write-side maintenance and query-side utilization of an existing index.
 
 ## Create indexes
 
@@ -51,7 +50,7 @@ An empty handle requires no polling. Otherwise, a successful completed poll rele
 
 MongoDB's [Index Management specification](https://github.com/mongodb/specifications/blob/master/source/index-management/index-management.md) provides the external driver-facing model. It separates an index's key pattern/options from operation-wide creation options; the driver assembles per-index definitions into the command's `indexes` array. The reference is licensed under [CC BY-NC-SA 3.0 US](https://github.com/mongodb/specifications/blob/master/LICENSE.md). It is not a description of DocumentDB internals or evidence of complete compatibility; the architecture here is independently described from DocumentDB's implementation.
 
-Within the backend, [command parsing](../../pg_documentdb/src/commands/create_indexes.c) separates the command envelope from individual definitions. `ParseCreateIndexesArg()` establishes request-level context; `GetIndexesDefList()` produces the per-index creation models declared in [create_indexes.h](../../pg_documentdb/include/commands/create_indexes.h). This boundary keeps operation controls separate from the properties of one index.
+Within the backend, [command parsing](../../pg_documentdb/src/commands/create_indexes.c) separates the command envelope from individual definitions. `ParseCreateIndexesArg()` establishes request-level context; `GetIndexesDefList()` produces the per-index definitions in the command data model declared in [create_indexes.h](../../pg_documentdb/include/commands/create_indexes.h). This boundary keeps operation controls separate from the properties of one index.
 
 `IndexDef` contains the interpreted definition used by creation, not merely the incoming BSON. Its key model preserves compound-key order and index kind; effective settings depend on defaults, explicit requests, configuration, and index eligibility. Some inputs have both BSON and derived forms because their consumers differ: a partial predicate must remain representable in catalog metadata while also being usable in PostgreSQL DDL. The header and parser own the full attribute and option inventories.
 
@@ -79,7 +78,7 @@ Failure reporting, retries, cancellation, and reconciliation of catalog and phys
 
 ### PostgreSQL DDL construction
 
-`CreatePostgresIndexCreationCmd()` and `GenerateIndexExprStr()` in [create_indexes.c](../../pg_documentdb/src/commands/create_indexes.c) lower the creation model into a PostgreSQL index definition. The key boundary is the selected indexed input, access method, operator class, and options; together they configure subsequent builds, writes, and reads.
+`CreatePostgresIndexCreationCmd()` and `GenerateIndexExprStr()` in [create_indexes.c](../../pg_documentdb/src/commands/create_indexes.c) lower the command data model into a PostgreSQL index definition. The key boundary is the selected indexed input, access method, operator class, and options; together they configure subsequent builds, writes, and reads.
 
 The [operator-class binding](#access-method-and-operator-class-binding) below describes that shared contract. A complete statement-level trace and the unique, sparse, partial, wildcard, and specialized-index variants remain an outline.
 
@@ -91,11 +90,11 @@ The [operator-class binding](#access-method-and-operator-class-binding) below de
 
 ### Index catalog and metadata
 
-`__API_CATALOG_SCHEMA__.collection_indexes` is the durable logical registry, not the physical document-index contents. Its [SQL definition](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.10-0.sql) and [subsequent schema extension](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.23-0.sql) own the persisted schema and constraints. The registry connects a collection and logical index identity to a specification and creation-validity state. The logical ID, user-visible name, and PostgreSQL relation identity are separate concepts.
+`documentdb_api_catalog.collection_indexes` is the durable logical registry, not the physical document-index contents. The schema name is set by `API_CATALOG_SCHEMA_NAME` in the [extension Makefile](../../pg_documentdb/Makefile). Its [SQL definition](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.10-0.sql) and [subsequent schema extension](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.23-0.sql) own the persisted schema and constraints. The registry connects a collection and logical index identity to a specification and creation-validity state. The logical ID, user-visible name, and PostgreSQL relation identity are separate concepts.
 
 [`IndexSpec`](../../pg_documentdb/include/metadata/index.h) is the catalog metadata representation in C. Together with [metadata/index.c](../../pg_documentdb/src/metadata/index.c), it forms a small **data-mapping layer**: explicit converters bridge C values and SQL composite/domain values, accessors manage persistence and lookup, and serializers reconstruct BSON for listing or replay. This is roughly ORM-like in purpose, but not a full ORM: the useful analogy is the representation/persistence boundary, not automatic object tracking or automatic physical-index generation.
 
-`MakeIndexSpecForIndexDef()` in [the command implementation](../../pg_documentdb/src/commands/create_indexes.c) projects the creation model into that catalog representation. This preserves the distinction between the model used to execute a command and the definition retained for future administration. SQL schema, C mappings, specification comparison, and serialization must agree; the source comments identify their synchronization boundary. The original schema file alone is not the full evolved definition.
+`MakeIndexSpecForIndexDef()` in [the command implementation](../../pg_documentdb/src/commands/create_indexes.c) projects the command data model into that catalog representation. This preserves the distinction between the model used to execute a command and the definition retained for future administration. SQL schema, C mappings, specification comparison, and serialization must agree; the source comments identify their synchronization boundary. The original schema file alone is not the full evolved definition.
 
 Creation validity, active-build state, and queue status answer different questions. An invalid catalog entry does not prove that a build is active, and catalog readers intentionally differ in whether they include building indexes. Likewise, specification equivalence is semantic rather than raw BSON equality, and listing output is reconstructed rather than a verbatim copy of the original request. The metadata accessors own those policies; their complete lifecycle implications remain part of the orchestration trace.
 
