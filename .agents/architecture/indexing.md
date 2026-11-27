@@ -42,7 +42,7 @@ Creating an index requires coordinating both paths: validating the definition, r
 
 The [gateway request processor](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/process.rs) dispatches index-creation requests to [the indexing processor](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/indexing.rs). The [PostgreSQL data client](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/documentdb_data_client.rs) submits the database name and BSON command through the [query catalog](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/query_catalog.rs) to `documentdb_api.create_indexes_background(...)`.
 
-The [extension SQL declaration](../../pg_documentdb/sql/udfs/index_mgmt/create_index_background--latest.sql) binds that entry point to `command_create_indexes_background()` in [the backend command implementation](../../pg_documentdb/src/commands/create_indexes_background.c). The backend routes submission to the metadata coordinator, executing locally through SPI or through the routing hook as appropriate. Wire framing, authentication, and the full distributed execution model are outside this trace.
+The [extension SQL declaration](../../pg_documentdb/sql/udfs/index_mgmt/create_index_background--latest.sql) binds that entry point to `command_create_indexes_background()` in [the backend command implementation](../../pg_documentdb/src/commands/create_indexes_background.c).
 
 **Submission and completion are separate contracts.** Submission returns a command response, success indication, and a BSON completion handle when waiting is needed. The gateway owns completion polling through the status API, whose result distinguishes success from completion. These are positional SQL/gateway contracts; the SQL declarations and gateway consumers above are their authoritative definitions.
 
@@ -202,6 +202,8 @@ The lowest indexing layer is the **physical index layout on disk** and the acces
 The described boundaries come from source inspection; regression expectations were inspected, not freshly executed. Inline source links own implementation details and may evolve. This draft is not a runtime conformance claim or an approved normative architecture.
 
 The principal open areas are complete creation/deletion orchestration, transaction and failure lifetimes, write dispatch, query planning/rechecks, and the physical on-disk structures. Keep these unresolved boundaries explicit as the document expands.
+
+**TODO: MX and DDL.** Add a separate architecture section covering MX handling for DDL generally, and create/drop indexes in particular, including metadata-coordinator routing and its relationship to DDL orchestration.
 
 ### Agent-guidance review checkpoints
 
