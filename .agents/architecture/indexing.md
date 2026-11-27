@@ -6,13 +6,13 @@ See the [architecture reference](../arch.md#subsystem-architecture) for DDL and 
 
 ## Layered architecture
 
-Indexing separates a logical index definition from its persisted metadata and physical realization:
+The Indexing subsystem maintains separate logical index definition and the persisted metadata and physical realization for that index:
 
 | Layer | Responsibility | Main representation or boundary |
 | --- | --- | --- |
 | Protocol and command entry | Accept an index-management request and expose its result/completion to the client. | Gateway processor and extension SQL API. |
-| Command/model | Interpret the request, resolve effective options, and supply the definition used for creation. | `CreateIndexesArg` and `IndexDef`. |
-| Catalog metadata mapping | Map a definition to durable metadata, retrieve it, and reconstruct external specifications. | `IndexSpec` and metadata accessors. |
+| Command/model | Interpret the request, resolve effective options, and supply the index definition used for creation. | `CreateIndexesArg` and `IndexDef`. |
+| Catalog metadata mapping | Map an index definition to durable metadata, retrieve it, and reconstruct external specifications. | `IndexSpec` and metadata accessors. |
 | Logical data model | Persist index identity, specification, and creation validity. | `documentdb_api_catalog.collection_indexes`. |
 | PostgreSQL index integration and BSON semantics | Bind an index to an access method/operator class and translate documents and predicates into compatible terms. | PostgreSQL DDL, operator-class options, and callbacks. |
 | Physical index storage | Organize and maintain the physical index, associate terms with document tuples, and support scans. | Extended RUM access method and on-disk index structures. |
@@ -28,17 +28,19 @@ flowchart TB
     command --> physical
 ```
 
-The **command/model component** maps to [index command handling and DDL generation](../../pg_documentdb/src/commands/create_indexes.c), [build orchestration](../../pg_documentdb/src/commands/create_indexes_background.c), and [the command data model](../../pg_documentdb/include/commands/create_indexes.h). The **catalog component** maps to [metadata accessors](../../pg_documentdb/src/metadata/index.c), [catalog-facing types](../../pg_documentdb/include/metadata/index.h), and [the persisted schema](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.10-0.sql). The **physical component** encompasses [operator-class integration and BSON semantics](../../pg_documentdb/src/opclass/) and [Extended RUM storage](../../pg_documentdb_extended_rum/).
+- The **command/model component** maps to [index command handling and DDL generation](../../pg_documentdb/src/commands/create_indexes.c), [build orchestration](../../pg_documentdb/src/commands/create_indexes_background.c), and [the command data model](../../pg_documentdb/include/commands/create_indexes.h).
+- The **catalog component** maps to [metadata accessors](../../pg_documentdb/src/metadata/index.c), [catalog-facing types](../../pg_documentdb/include/metadata/index.h), and [the persisted schema](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.10-0.sql).
+- The **physical component** encompasses [operator-class integration and BSON semantics](../../pg_documentdb/src/opclass/) and [Extended RUM storage](../../pg_documentdb_extended_rum/).
 
-The arrows express architectural dependencies, not build sequencing or strict source-directory boundaries. In particular, physical DDL generation currently lives alongside command handling. `IndexSpec` bridges the command data model and durable catalog; PostgreSQL DDL binds the physical index to its access method and operator-class configuration. The catalog-assigned index identity connects the two branches.
+The arrows express architectural dependencies, not build sequencing or strict source-directory boundaries. `IndexSpec` bridges the command data model and durable catalog; PostgreSQL DDL binds the physical index to its access method and operator-class configuration. The catalog-assigned index identity connects these two execution paths.
 
-Creating an index requires coordinating both branches: validating the definition, registering metadata, building the physical index, and recording completion or cleaning up after failure. [Index-creation orchestration](#index-creation-orchestration) owns this cross-layer control flow rather than forming another layer. The sections below follow creation and deletion, then write-side maintenance and query-side utilization of an existing index.
+Creating an index requires coordinating both paths: validating the definition, registering metadata, building the physical index, and recording completion or cleaning up after failure. [Index-creation orchestration](#index-creation-orchestration) owns this cross-layer control flow rather than forming another layer. The sections below follow creation and deletion, then write-side maintenance and query-side utilization of an existing index.
 
 ## Create indexes
 
 ### Wire-protocol entry point
 
-The [gateway request processor](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/process.rs) dispatches index-creation requests to [the indexing processor](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/indexing.rs). The [PostgreSQL data client](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/documentdb_data_client.rs) submits the database name and BSON command through the [query catalog](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/query_catalog.rs) to `__API_SCHEMA_V2__.create_indexes_background(...)`. The gateway does not generate physical index DDL.
+The [gateway request processor](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/process.rs) dispatches index-creation requests to [the indexing processor](../../pg_documentdb_gw/documentdb_gateway_core/src/processor/indexing.rs). The [PostgreSQL data client](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/documentdb_data_client.rs) submits the database name and BSON command through the [query catalog](../../pg_documentdb_gw/documentdb_gateway_core/src/postgres/query_catalog.rs) to `documentdb_api.create_indexes_background(...)`.
 
 The [extension SQL declaration](../../pg_documentdb/sql/udfs/index_mgmt/create_index_background--latest.sql) binds that entry point to `command_create_indexes_background()` in [the backend command implementation](../../pg_documentdb/src/commands/create_indexes_background.c). The backend routes submission to the metadata coordinator, executing locally through SPI or through the routing hook as appropriate. Wire framing, authentication, and the full distributed execution model are outside this trace.
 
@@ -101,6 +103,21 @@ Creation validity, active-build state, and queue status answer different questio
 ### Access method and operator-class binding
 
 PostgreSQL separates physical index machinery from BSON semantics. The **access method** manages index storage and traversal; the **operator class** supplies extraction, comparison, and matching semantics for the indexed values. For the regular `{ a: 1 }` example, the indexed input is the full BSON `document` column. Configured path selection belongs to the operator class, not a per-row SQL expression that extracts `a` first.
+
+For illustration, a regular non-unique `{ a: 1 }` index using composite configuration and the usual term-size budget can be represented by this PostgreSQL statement (with illustrative collection and index IDs):
+
+```sql
+CREATE INDEX documents_rum_index_8702
+ON documentdb_data.documents_8701
+USING documentdb_rum (
+    document documentdb_api_internal.bson_rum_composite_path_ops(
+        pathspec='[ "a" ]',
+        tl=2691
+    )
+);
+```
+
+Here `document` is the indexed BSON input, `documentdb_rum` selects the access method, and the operator class configures extraction for path `a` with a term-size budget. This is one configuration, not a universal DDL template; effective settings and eligibility determine the actual binding.
 
 The [composite](../../pg_documentdb/sql/schema/composite_path_operator_class--0.103-0.sql) and [single-path](../../pg_documentdb/sql/schema/single_path_operator_class--0.10-0.sql) declarations define the PostgreSQL contract; their [SQL-to-C bindings](../../pg_documentdb/sql/udfs/rum/composite_path_operator_functions--0.110-0.sql) connect that contract to the implementation. Operator strategies and support-function slots are separate interfaces: strategies identify query operations, while support slots identify callbacks. In particular, support slot 2 is the document-extraction boundary used below.
 
