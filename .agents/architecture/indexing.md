@@ -15,7 +15,7 @@ The Indexing subsystem maintains separate logical index definition and the persi
 | Catalog metadata mapping | Map an index definition to durable metadata, retrieve it, and reconstruct external specifications. | `IndexSpec` and metadata accessors. |
 | Logical data model | Persist index identity, specification, and creation validity. | `documentdb_api_catalog.collection_indexes`. |
 | PostgreSQL index integration and BSON semantics | Bind an index to an access method/operator class and translate documents and predicates into compatible terms. | PostgreSQL DDL, operator-class options, and callbacks. |
-| Physical index storage | Organize and maintain the physical index, associate terms with document tuples, and support scans. | Extended RUM access method and on-disk index structures. |
+| Index access-method implementation | Provide storage and maintenance, scan execution, operator-class support contracts, and planning capabilities and cost estimates. | PostgreSQL's index AM interface and the selected RUM implementation. |
 
 Within the indexing subsystem in the extension, these responsibilities form three architectural components:
 
@@ -23,18 +23,18 @@ Within the indexing subsystem in the extension, these responsibilities form thre
 flowchart TB
     command["Command/model layer<br/> - Index commands<br/> - command data model"]
     catalog["Catalog layer<br/> - Metadata mapping<br/> - logical data model"]
-    physical["Physical layer<br/> - PostgreSQL index integration<br/> - BSON semantics<br/> - RUM storage"]
+    integration["PostgreSQL index integration<br/> - BSON semantics<br/> - Access-method implementation"]
     command --> catalog
-    command --> physical
+    command --> integration
 ```
 
 - The **command/model component** maps to [index command handling and DDL generation](../../pg_documentdb/src/commands/create_indexes.c), [build orchestration](../../pg_documentdb/src/commands/create_indexes_background.c), and [the command data model](../../pg_documentdb/include/commands/create_indexes.h).
 - The **catalog component** maps to [metadata accessors](../../pg_documentdb/src/metadata/index.c), [catalog-facing types](../../pg_documentdb/include/metadata/index.h), and [the persisted schema](../../pg_documentdb/sql/schema/collection_indexes_metadata--0.10-0.sql).
-- The **physical component** encompasses [operator-class integration and BSON semantics](../../pg_documentdb/src/opclass/) and [Extended RUM storage](../../pg_documentdb_extended_rum/).
+- The **PostgreSQL index integration component** encompasses [operator-class integration and BSON semantics](../../pg_documentdb/src/opclass/), [DocumentDB's RUM integration](../../pg_documentdb/src/index_am/), and [the Extended RUM implementation](../../pg_documentdb_extended_rum/).
 
 The arrows express architectural dependencies, not build sequencing or strict source-directory boundaries. `IndexSpec` bridges the command data model and durable catalog; PostgreSQL DDL binds the physical index to its access method and operator-class configuration. The catalog-assigned index identity connects these two execution paths.
 
-Creating an index requires coordinating both paths: validating the definition, registering metadata, building the physical index, and recording completion or cleaning up after failure. [Index-creation orchestration](#index-creation-orchestration) owns this cross-layer control flow rather than forming another layer. The sections below follow creation and deletion, then write-side maintenance and query-side utilization of an existing index.
+Creating an index requires coordinating both paths: validating the definition, registering metadata, building the physical index, and recording completion or cleaning up after failure. [Index-creation orchestration](#index-creation-orchestration) owns this cross-layer control flow rather than forming another layer. The sections below follow creation and deletion, establish the shared contracts and RUM access-method architecture, then describe write-side maintenance and query-side utilization of an existing index.
 
 ## Create indexes
 
@@ -90,9 +90,22 @@ The [operator-class binding](#access-method-and-operator-class-binding) below de
 
 Creation validity, active-build state, and queue status answer different questions. An invalid catalog entry does not prove that a build is active, and catalog readers intentionally differ in whether they include building indexes. Likewise, specification equivalence is semantic rather than raw BSON equality, and listing output is reconstructed rather than a verbatim copy of the original request. The metadata accessors own those policies; their complete lifecycle implications remain part of the orchestration trace.
 
+### PostgreSQL index access-method contract
+
+PostgreSQL discovers an index access method's capabilities and invokes its implementation through the handler-provided `IndexAmRoutine`. This is the integration interface for the AM's responsibilities, not a storage-only API. The [PostgreSQL index AM documentation](https://www.postgresql.org/docs/16/index-api.html) owns the detailed interface definition.
+
+An index AM provides four related responsibilities:
+
+- **Storage and maintenance:** organize the index and support its build and maintenance lifecycle, including concurrency and recovery requirements.
+- **Scan execution:** interpret PostgreSQL scan keys, traverse the index, and return candidate tuple identifiers or supported index values, including any recheck requirements.
+- **Operator-class support contracts:** define and invoke the type-specific operations required by the AM, allowing index mechanics to be separated from value semantics.
+- **Planning capabilities and costing:** advertise supported operations and estimate index-access costs and selectivity; PostgreSQL retains responsibility for choosing the plan.
+
+RUM implements these responsibilities as an extensible inverted-index AM. Its [architecture outline](#rum-access-method-architecture) below provides the implementation counterpart to this contract; the write and query sections describe how DocumentDB uses it.
+
 ### Access method and operator-class binding
 
-PostgreSQL separates physical index machinery from BSON semantics. The **access method** manages index storage and traversal; the **operator class** supplies extraction, comparison, and matching semantics for the indexed values. For the regular `{ a: 1 }` example, the indexed input is the full BSON `document` column. Configured path selection belongs to the operator class, not a per-row SQL expression that extracts `a` first.
+PostgreSQL separates access-method machinery from type-specific operator-class semantics. The **access method** implements the contract above; the **operator class** supplies extraction, comparison, and matching semantics for BSON values. For the regular `{ a: 1 }` example, the indexed input is the full BSON `document` column. Configured path selection belongs to the operator class, not a per-row SQL expression that extracts `a` first.
 
 For illustration, a regular non-unique `{ a: 1 }` index using composite configuration and the usual term-size budget can be represented by this PostgreSQL statement (with illustrative collection and index IDs):
 
@@ -120,6 +133,26 @@ A one-field user index does not necessarily select the single-path operator clas
 An index term is a serialized search key, not a document or a document tuple identifier. The [term representation implementation](../../pg_documentdb/src/opclass/gin_index_term.c) owns its encoding. The access method associates terms with tuples and organizes the physical index; the operator class determines what those terms mean.
 
 Document extraction and query matching must agree on path/component order, BSON type distinctions, ordering/collation, missing values, and any information lost through truncation. Decoded BSON in regression expectations is an inspection view, not an on-disk byte-layout specification. Multikey/truncation bookkeeping can be carried as special terms or, with compatible capabilities, access-method metadata; this internal state is distinct from the logical index catalog.
+
+## RUM access-method architecture
+
+**Outline only:** describe how public RUM and DocumentDB's fork fulfill the access-method contract, and how DocumentDB integrates the selected implementation. Storage is one responsibility alongside scan execution, operator-class support, and costing. The following headings are scaffolding, not completed architecture descriptions.
+
+### Public RUM and the DocumentDB fork
+
+### DocumentDB integration and implementation selection
+
+### Storage and maintenance
+
+#### Index builds and incremental maintenance
+
+#### Concurrency, WAL, and recovery
+
+### Scan execution
+
+### Operator-class support contracts
+
+### Planning capabilities and cost estimation
 
 ## Write-path index maintenance
 
@@ -157,7 +190,7 @@ Sharing the core makes the helper a useful test tap, but not an end-to-end proof
 
 ### Writing index entries
 
-**Outline:** handoff of extracted terms to the access method, tuple association, and update/delete maintenance. The [physical-storage layer](#extended-rum-physical-storage) owns the index structures being maintained.
+**Outline:** handoff of extracted terms to the access method, tuple association, and update/delete maintenance. The [RUM storage and maintenance outline](#storage-and-maintenance) covers the index structures being maintained.
 
 ## Query-path index utilization
 
@@ -170,22 +203,6 @@ This is the read-side counterpart to write-side term generation, not part of ind
 ### Index scanning, term comparison, consistency checks, and document rechecks
 
 ### Compound prefixes, ordering, and fallback conditions
-
-## Extended RUM physical storage
-
-The lowest indexing layer is the **physical index layout on disk** and the access-method operations that maintain and traverse it. It is not the logical `collection_indexes` data model, nor does the decoded term view specify its page layout. [`pg_documentdb_extended_rum/`](../../pg_documentdb_extended_rum/) and [its access-method adapter](../../pg_documentdb_extended_rum/src/documentdb_extended_rum_adapter.c) are the implementation entry points for this layer, shared by builds, writes, and reads.
-
-**Outline only:** the on-disk organization and storage algorithms have not yet been described. The following sections will complete the downward architecture trace without treating BSON extraction as physical storage itself.
-
-### Component boundaries, access-method registration, and RUM core integration
-
-### Index builds and operator-class callback invocation
-
-### Term storage, tuple identifiers, and write maintenance
-
-### Scan execution and operator-class interaction
-
-### Concurrency, WAL, recovery, and resource-manager variants
 
 ## Evidence, limitations, and open questions
 
