@@ -127,7 +127,7 @@ sequenceDiagram
 
 ## Subsystem architecture
 
-The [indexing subsystem architecture](architecture/indexing.md) spans DDL and DML. Its [layered view](architecture/indexing.md#layered-architecture) separates the command/model, catalog mapping, logical data model, BSON semantics, and physical index storage. The [shared foundations](architecture/indexing.md#shared-foundations) describe the contracts between these layers; the [Extended RUM on-disk layout](architecture/indexing.md#extended-rum-physical-storage) remains an outline shared by index builds, writes, and reads.
+The [indexing subsystem architecture](architecture/indexing.md) spans DDL and DML. Its [layered view](architecture/indexing.md#layered-architecture) separates the command/model, catalog mapping, logical data model, BSON semantics, and index access-method implementation. The [shared foundations](architecture/indexing.md#shared-foundations) describe the contracts between these layers, including PostgreSQL's index AM interface; the [RUM access-method architecture](architecture/indexing.md#rum-access-method-architecture) remains an outline covering the implementation responsibilities shared by index builds, writes, and reads.
 
 ### DDL
 
